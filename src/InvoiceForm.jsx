@@ -1,6 +1,5 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import {
-  ArrowLeft,
   Building2,
   UserRound,
   CalendarDays,
@@ -10,7 +9,13 @@ import {
   Download,
   FileText,
 } from 'lucide-react'
+
 import { generateInvoicePDF } from './generateInvoicePDF'
+import {
+  saveInvoice,
+  saveSettings,
+  getSettings,
+} from './utils/storage'
 
 const initialFormData = {
   businessName: '',
@@ -23,6 +28,19 @@ const initialFormData = {
   invoiceNumber: `INV-${Date.now().toString().slice(-6)}`,
   issueDate: new Date().toISOString().slice(0, 10),
   dueDate: '',
+}
+
+// Load previously saved business details
+const loadInitialFormData = () => {
+  const settings = getSettings()
+
+  return {
+    ...initialFormData,
+    businessName: settings.businessName || '',
+    businessEmail: settings.businessEmail || '',
+    businessPhone: settings.businessPhone || '',
+    businessAddress: settings.businessAddress || '',
+  }
 }
 
 const createItem = () => ({
@@ -38,20 +56,27 @@ const formatCurrency = (amount) =>
     currency: 'GHS',
   }).format(Number(amount || 0))
 
-export default function InvoiceForm({ onBack }) {
-  const [formData, setFormData] = useState(initialFormData)
-  const [logo, setLogo] = useState('')
+export default function InvoiceForm() {
+  const [formData, setFormData] = useState(loadInitialFormData)
+  const [logo, setLogo] = useState(() => getSettings().logo || '')
   const [items, setItems] = useState([createItem()])
   const [taxRate, setTaxRate] = useState(0)
   const [discountAmount, setDiscountAmount] = useState(0)
   const [isGenerating, setIsGenerating] = useState(false)
+  const [savedInvoiceId, setSavedInvoiceId] = useState(null)
 
-  useEffect(() => {
-    return () => {
-      if (logo) URL.revokeObjectURL(logo)
-    }
-  }, [logo])
+  // Save business details for future invoices
+  const rememberBusinessDetails = () => {
+    saveSettings({
+      businessName: formData.businessName,
+      businessEmail: formData.businessEmail,
+      businessPhone: formData.businessPhone,
+      businessAddress: formData.businessAddress,
+      logo,
+    })
+  }
 
+  // Update invoice details
   const handleChange = (event) => {
     const { name, value } = event.target
 
@@ -61,8 +86,10 @@ export default function InvoiceForm({ onBack }) {
     }))
   }
 
+  // Upload and store logo as a data URL
   const handleLogoUpload = (event) => {
     const file = event.target.files?.[0]
+
     if (!file) return
 
     if (!file.type.startsWith('image/')) {
@@ -70,11 +97,25 @@ export default function InvoiceForm({ onBack }) {
       return
     }
 
-    if (logo) URL.revokeObjectURL(logo)
+    if (file.size > 2 * 1024 * 1024) {
+      alert('Please select an image smaller than 2MB.')
+      return
+    }
 
-    setLogo(URL.createObjectURL(file))
+    const reader = new FileReader()
+
+    reader.onload = () => {
+      setLogo(reader.result)
+    }
+
+    reader.onerror = () => {
+      alert('Unable to read the logo image.')
+    }
+
+    reader.readAsDataURL(file)
   }
 
+  // Update invoice item
   const handleItemChange = (id, field, value) => {
     setItems((previous) =>
       previous.map((item) =>
@@ -85,17 +126,21 @@ export default function InvoiceForm({ onBack }) {
     )
   }
 
+  // Add invoice item
   const addItem = () => {
     setItems((previous) => [...previous, createItem()])
   }
 
+  // Remove invoice item
   const removeItem = (id) => {
     setItems((previous) => {
       if (previous.length === 1) return previous
+
       return previous.filter((item) => item.id !== id)
     })
   }
 
+  // Calculate subtotal
   const subtotal = items.reduce((sum, item) => {
     const quantity = Math.max(0, Number(item.quantity) || 0)
     const unitPrice = Math.max(0, Number(item.unitPrice) || 0)
@@ -103,44 +148,82 @@ export default function InvoiceForm({ onBack }) {
     return sum + quantity * unitPrice
   }, 0)
 
+  // Calculate tax
   const safeTaxRate = Math.max(0, Number(taxRate) || 0)
   const taxAmount = subtotal * (safeTaxRate / 100)
+
+  // Calculate discount
   const safeDiscount = Math.min(
     subtotal + taxAmount,
     Math.max(0, Number(discountAmount) || 0)
   )
+
+  // Calculate total
   const total = subtotal + taxAmount - safeDiscount
 
-  const handleSaveInformation = () => {
-    console.log({
-      formData,
-      logo,
-      items,
-      subtotal,
-      taxRate: safeTaxRate,
-      taxAmount,
-      discountAmount: safeDiscount,
-      total,
-    })
-
-    alert('Invoice information logged successfully.')
-  }
-
-  const handleDownloadPDF = async () => {
+  // Validate invoice
+  const validateInvoice = () => {
     if (!formData.businessName.trim()) {
-      alert('Please enter your business name before downloading.')
-      return
+      alert('Please enter your business name.')
+      return false
     }
 
     if (!formData.customerName.trim()) {
-      alert('Please enter the customer name before downloading.')
-      return
+      alert('Please enter the customer name.')
+      return false
     }
 
     if (!items.some((item) => item.description.trim())) {
       alert('Please add at least one invoice item.')
-      return
+      return false
     }
+
+    return true
+  }
+
+  // Save invoice to local storage
+  const handleSaveInformation = () => {
+    if (!validateInvoice()) return
+
+    try {
+      const invoice = saveInvoice({
+        id: savedInvoiceId || crypto.randomUUID(),
+
+        formData: { ...formData },
+
+        logo,
+
+        items: items.map((item) => ({
+          ...item,
+          quantity: Number(item.quantity) || 0,
+          unitPrice: Number(item.unitPrice) || 0,
+        })),
+
+        subtotal,
+        taxRate: safeTaxRate,
+        taxAmount,
+        discountAmount: safeDiscount,
+        total,
+
+        status: 'unpaid',
+      })
+
+      setSavedInvoiceId(invoice.id)
+
+      // Remember business details for future invoices
+      rememberBusinessDetails()
+
+      alert('Invoice saved successfully!')
+    } catch (error) {
+      console.error('Invoice saving failed:', error)
+
+      alert(error.message || 'Unable to save invoice.')
+    }
+  }
+
+  // Generate and download PDF
+  const handleDownloadPDF = async () => {
+    if (!validateInvoice()) return
 
     setIsGenerating(true)
 
@@ -155,9 +238,15 @@ export default function InvoiceForm({ onBack }) {
         discountAmount: safeDiscount,
         total,
       })
+
+      // Remember business details after successful PDF generation
+      rememberBusinessDetails()
     } catch (error) {
       console.error('PDF generation failed:', error)
-      alert('Unable to generate the invoice PDF. Please try again.')
+
+      alert(
+        'Unable to generate the invoice PDF. Please try again.'
+      )
     } finally {
       setIsGenerating(false)
     }
@@ -176,15 +265,6 @@ export default function InvoiceForm({ onBack }) {
         {/* Header */}
         <div className="mb-8 flex flex-wrap items-center justify-between gap-4">
           <div>
-            <button
-              type="button"
-              onClick={onBack}
-              className="mb-4 flex items-center gap-2 text-sm font-medium text-slate-500 hover:text-indigo-600"
-            >
-              <ArrowLeft size={18} />
-              Back to Dashboard
-            </button>
-
             <h1 className="text-2xl font-bold text-slate-900">
               Create New Invoice
             </h1>
@@ -537,7 +617,7 @@ export default function InvoiceForm({ onBack }) {
                       <div className="mt-2 flex min-h-12 items-center rounded-xl bg-slate-50 px-4 text-sm font-bold text-slate-800">
                         {formatCurrency(
                           Number(item.quantity || 0) *
-                            Number(item.unitPrice || 0)
+                          Number(item.unitPrice || 0)
                         )}
                       </div>
                     </div>
@@ -563,7 +643,9 @@ export default function InvoiceForm({ onBack }) {
                   min="0"
                   step="0.01"
                   value={taxRate}
-                  onChange={(event) => setTaxRate(event.target.value)}
+                  onChange={(event) =>
+                    setTaxRate(event.target.value)
+                  }
                   className={inputClass}
                 />
               </div>
@@ -636,9 +718,12 @@ export default function InvoiceForm({ onBack }) {
               className="flex items-center justify-center gap-2 rounded-xl bg-indigo-600 px-6 py-3 text-sm font-semibold text-white transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-60"
             >
               <Download size={18} />
-              {isGenerating ? 'Generating PDF...' : 'Download Invoice PDF'}
+              {isGenerating
+                ? 'Generating PDF...'
+                : 'Download Invoice PDF'}
             </button>
           </div>
+
         </div>
       </div>
     </div>
